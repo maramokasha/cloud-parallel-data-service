@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloud-Based Parallel Data Processing Service</title>
+<style>
+:root{font-family:Inter,Arial,sans-serif;color:#17233b;background:#f3f6fa}
+*{box-sizing:border-box}body{margin:0}.wrap{max-width:1120px;margin:auto;padding:26px}
+header{background:#123d70;color:#fff;padding:28px;border-radius:18px}
+h1{margin:0 0 8px;font-size:26px}.muted{color:#66758d}.panel{background:#fff;padding:22px;border-radius:16px;margin-top:18px;box-shadow:0 5px 22px #152b4810}
+button,.download{background:#1769aa;color:white;border:0;border-radius:9px;padding:10px 15px;cursor:pointer;text-decoration:none;display:inline-block}
+button.secondary{background:#e8f0f8;color:#17466f}button:disabled{opacity:.5;cursor:wait}
+input,select{padding:10px;border:1px solid #ccd6e2;border-radius:8px;margin:7px 8px 7px 0;max-width:100%}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.pill{background:#eaf3fc;padding:4px 9px;border-radius:20px;font-size:12px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f9;padding:14px;border-radius:10px;max-height:360px;overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;display:block;overflow-x:auto}td,th{text-align:left;padding:9px;border-bottom:1px solid #e6ebf1;white-space:nowrap}
+label{font-weight:600;font-size:14px}.status{font-weight:700}.error{color:#a32626}.ok{color:#137547}
+small{color:#66758d}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.hidden{display:none}.note{background:#fff8e8;padding:12px;border-radius:10px;color:#79541b}
+</style>
+</head>
+<body><div class="wrap">
+<header><h1>Cloud-Based Parallel Data Processing Service</h1>
+<div>Upload datasets, prepare data, and run distributed Spark analytics on Google Cloud.</div></header>
+
+<section class="panel"><h2>1. Upload and validate a dataset</h2>
+<p class="muted">CSV, JSON, and Parquet. The app displays a preview and basic dataset measures.</p>
+<input type="file" id="file" accept=".csv,.json,.parquet"><button id="uploadBtn" onclick="upload()">Upload dataset</button>
+<div id="uploadResult" aria-live="polite"></div></section>
+
+<section class="panel"><h2>2. Select a Spark operation</h2>
+<div class="grid">
+<div><label for="datasetId">Dataset ID</label><br><input id="datasetId" placeholder="Upload a dataset first" style="width:100%"></div>
+<div><label for="operation">Operation</label><br><select id="operation" onchange="updateFields()" style="width:100%">
+<option value="profile">Data profiling (5+ measures)</option>
+<option value="clean">Data cleaning (impute missing + remove duplicates)</option>
+<option value="kmeans">K-Means clustering (unsupervised)</option>
+<option value="classification">Random Forest classification (supervised)</option>
+<option value="regression">Random Forest regression (supervised)</option>
+<option value="correlation">Pearson correlation analysis</option>
+<option value="aggregation">Group-by aggregation</option>
+</select></div>
+<div id="kField"><label for="k">Number of clusters (K)</label><br><input id="k" type="number" min="2" max="10" value="3" style="width:100%"></div>
+<div id="targetField" class="hidden"><label for="targetColumn">Target column</label><br><input id="targetColumn" placeholder="e.g. label" style="width:100%"></div>
+<div id="groupField" class="hidden"><label for="groupColumn">Group-by column</label><br><input id="groupColumn" placeholder="e.g. department" style="width:100%"></div>
+</div>
+<div class="actions"><button id="runBtn" onclick="runJob()">Submit Spark job</button><button class="secondary" onclick="loadJobs()">Refresh job history</button></div>
+<div id="jobResult" aria-live="polite"></div>
+</section>
+
+<section class="panel"><h2>3. Job history and monitoring</h2><div id="jobs">Loading jobs...</div></section>
+<section class="panel"><h2>4. Job results and downloads</h2><p class="muted">Select a completed job in the history to list its output files.</p><div id="outputs">No job selected.</div></section>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function updateFields(){
+ const op=$('operation').value;
+ $('kField').classList.toggle('hidden',op!=='kmeans');
+ $('targetField').classList.toggle('hidden',!['classification','regression'].includes(op));
+ $('groupField').classList.toggle('hidden',op!=='aggregation');
+}
+async function api(url,opts){
+ const r=await fetch(url,opts);let d={};try{d=await r.json()}catch(e){}
+ if(!r.ok)throw new Error(d.detail||`Request failed (${r.status})`);
+ return d;
+}
+async function upload(){
+ const f=$('file').files[0];if(!f){alert('Choose a CSV, JSON, or Parquet file first.');return;}
+ $('uploadBtn').disabled=true;$('uploadResult').textContent='Uploading and validating...';
+ try{
+  const fd=new FormData();fd.append('file',f);
+  const d=await api('/api/upload',{method:'POST',body:fd});
+  $('datasetId').value=d.dataset_id;
+  $('uploadResult').innerHTML=`<p><span class="pill">VALIDATED</span> <b>${esc(d.filename)}</b></p>
+  <p>Rows: ${d.rows} | Columns: ${d.columns} | Duplicates: ${d.duplicate_rows} | Size: ${d.dataset_size_bytes} bytes</p>
+  <p><b>Column types</b></p><pre>${esc(JSON.stringify(d.dtypes,null,2))}</pre>
+  <p><b>Missing values</b></p><pre>${esc(JSON.stringify(d.missing_values,null,2))}</pre>
+  <p><b>Preview (first 10 rows)</b></p><pre>${esc(JSON.stringify(d.preview,null,2))}</pre>
+  <p class="ok">Dataset ID copied into the operation form.</p>`;
+ }catch(e){$('uploadResult').innerHTML=`<p class="error">${esc(e.message)}</p>`;}
+ finally{$('uploadBtn').disabled=false;}
+}
+async function runJob(){
+ if(!$('datasetId').value.trim()){alert('Upload a dataset first.');return;}
+ const op=$('operation').value,fd=new FormData();
+ fd.append('dataset_id',$('datasetId').value.trim());fd.append('operation',op);fd.append('k',$('k').value);
+ fd.append('target_column',$('targetColumn').value.trim());fd.append('group_column',$('groupColumn').value.trim());
+ $('runBtn').disabled=true;$('jobResult').textContent='Submitting Spark job...';
+ try{
+  const d=await api('/api/jobs',{method:'POST',body:fd});
+  $('jobResult').innerHTML=`<p>Job <b>${esc(d.id)}</b> submitted. Status: <span class="status">${esc(d.status)}</span></p><p>Output: <code>${esc(d.output_uri)}</code></p>`;
+  await loadJobs();
+ }catch(e){$('jobResult').innerHTML=`<p class="error">${esc(e.message)}</p>`;await loadJobs();}
+ finally{$('runBtn').disabled=false;}
+}
+async function loadJobs(){
+ try{
+  const jobs=await api('/api/jobs');
+  if(!jobs.length){$('jobs').textContent='No jobs submitted yet.';return;}
+  $('jobs').innerHTML='<table><thead><tr><th>Job</th><th>Dataset</th><th>Operation</th><th>Status</th><th>Created</th><th>Started</th><th>Completed</th><th>Details</th></tr></thead><tbody>'+
+   jobs.map(j=>`<tr><td>${esc(j.id.slice(0,12))}</td><td>${esc(j.dataset_filename||j.dataset_id)}</td><td>${esc(j.operation)}</td><td class="status">${esc(j.status)}</td><td>${esc(j.created_at||'')}</td><td>${esc(j.started_at||'—')}</td><td>${esc(j.completed_at||'—')}</td><td>${j.error_message?`<span class="error">${esc(j.error_message)}</span>`:`<button class="secondary" onclick="showOutputs('${esc(j.id)}')">View outputs</button>`}</td></tr>`).join('')+
+   '</tbody></table>';
+ }catch(e){$('jobs').innerHTML=`<p class="error">${esc(e.message)}</p>`;}
+}
+async function showOutputs(jobId){
+ $('outputs').textContent='Loading output files...';
+ try{
+  const [d,s]=await Promise.all([
+   api(`/api/jobs/${encodeURIComponent(jobId)}/outputs`),
+   api(`/api/jobs/${encodeURIComponent(jobId)}/summary`)
+  ]);
+  const summary=s.summaries.length?`<h3>Key results</h3><pre>${esc(JSON.stringify(s.summaries,null,2))}</pre>`:'';
+  if(!d.files.length){$('outputs').innerHTML=summary||'No output files found yet. The job may still be running, or cloud storage is not configured.';return;}
+  $('outputs').innerHTML=summary+'<h3>Output files</h3><ul>'+d.files.map(f=>`<li>${esc(f.name)} (${esc(f.size)} bytes) — <a class="download" href="${esc(f.download_url)}">Download</a></li>`).join('')+'</ul>';
+ }catch(e){$('outputs').innerHTML=`<p class="error">${esc(e.message)}</p>`;}
+}
+updateFields();loadJobs();setInterval(loadJobs,15000);
+</script></body></html>
