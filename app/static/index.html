@@ -66,22 +66,80 @@ async function api(url,opts){
  if(!r.ok)throw new Error(d.detail||`Request failed (${r.status})`);
  return d;
 }
+
 async function upload(){
- const f=$('file').files[0];if(!f){alert('Choose a CSV, JSON, or Parquet file first.');return;}
- $('uploadBtn').disabled=true;$('uploadResult').textContent='Uploading and validating...';
+ const f = $('file').files[0];
+
+ if(!f){
+  alert('Choose a CSV, JSON, or Parquet file first.');
+  return;
+ }
+
+ $('uploadBtn').disabled = true;
+ $('uploadResult').textContent = 'Preparing upload...';
+
  try{
-  const fd=new FormData();fd.append('file',f);
-  const d=await api('/api/upload',{method:'POST',body:fd});
-  $('datasetId').value=d.dataset_id;
-  $('uploadResult').innerHTML=`<p><span class="pill">VALIDATED</span> <b>${esc(d.filename)}</b></p>
-  <p>Rows: ${d.rows} | Columns: ${d.columns} | Duplicates: ${d.duplicate_rows} | Size: ${d.dataset_size_bytes} bytes</p>
-  <p><b>Column types</b></p><pre>${esc(JSON.stringify(d.dtypes,null,2))}</pre>
-  <p><b>Missing values</b></p><pre>${esc(JSON.stringify(d.missing_values,null,2))}</pre>
-  <p><b>Preview (first 10 rows)</b></p><pre>${esc(JSON.stringify(d.preview,null,2))}</pre>
-  <p class="ok">Dataset ID copied into the operation form.</p>`;
- }catch(e){$('uploadResult').innerHTML=`<p class="error">${esc(e.message)}</p>`;}
- finally{$('uploadBtn').disabled=false;}
+  // Step 1: Request a resumable upload session
+  const sessionData = new FormData();
+  sessionData.append('filename', f.name);
+  sessionData.append('size', String(f.size));
+
+  const session = await api('/api/upload/session', {
+   method: 'POST',
+   body: sessionData
+  });
+
+  // Step 2: Upload the file directly to Google Cloud Storage
+  $('uploadResult').textContent = 'Uploading file to Cloud Storage...';
+
+  const uploadResponse = await fetch(session.upload_url, {
+   method: 'PUT',
+   headers: {
+    'Content-Type': 'application/octet-stream',
+    'Content-Range': `bytes 0-${f.size - 1}/${f.size}`
+   },
+   body: f
+  });
+
+  if(!uploadResponse.ok){
+   throw new Error(`Cloud Storage upload failed (${uploadResponse.status})`);
+  }
+
+  // Step 3: Ask the backend to validate and register the dataset
+  $('uploadResult').textContent = 'Upload complete. Validating dataset...';
+
+  const completeData = new FormData();
+  completeData.append('dataset_id', session.dataset_id);
+  completeData.append('object_name', session.object_name);
+  completeData.append('filename', f.name);
+  completeData.append('size', String(f.size));
+
+  const d = await api('/api/upload/complete', {
+   method: 'POST',
+   body: completeData
+  });
+
+  $('datasetId').value = d.dataset_id;
+
+  $('uploadResult').innerHTML = `
+   <p><span class="pill">VALIDATED</span> <b>${esc(d.filename)}</b></p>
+   <p>Rows: ${d.rows} | Columns: ${d.columns} | Duplicates: ${d.duplicate_rows} | Size: ${d.dataset_size_bytes} bytes</p>
+   <p><b>Column types</b></p>
+   <pre>${esc(JSON.stringify(d.dtypes,null,2))}</pre>
+   <p><b>Missing values</b></p>
+   <pre>${esc(JSON.stringify(d.missing_values,null,2))}</pre>
+   <p><b>Preview (first 10 rows)</b></p>
+   <pre>${esc(JSON.stringify(d.preview,null,2))}</pre>
+   <p class="ok">Dataset ID copied into the operation form.</p>
+  `;
+
+ }catch(e){
+  $('uploadResult').innerHTML = `<p class="error">${esc(e.message)}</p>`;
+ }finally{
+  $('uploadBtn').disabled = false;
+ }
 }
+
 async function runJob(){
  if(!$('datasetId').value.trim()){alert('Upload a dataset first.');return;}
  const op=$('operation').value,fd=new FormData();

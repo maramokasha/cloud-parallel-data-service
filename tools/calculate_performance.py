@@ -1,3 +1,4 @@
+
 """
 Calculate mean runtime, speedup, and efficiency
 from measured Spark runs.
@@ -150,3 +151,4 @@ except ImportError:
         "matplotlib is not installed; CSV calculations completed, "
         "but charts were not generated."
     )
+

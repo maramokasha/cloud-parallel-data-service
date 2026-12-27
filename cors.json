@@ -1,0 +1,17 @@
+
+[
+  {
+    "origin": [
+      "https://cloud-parallel-data-processing-service-723631929985.us-central1.run.app"
+    ],
+    "method": [
+      "PUT"
+    ],
+    "responseHeader": [
+      "Content-Type",
+      "Content-Range",
+      "Range"
+    ],
+    "maxAgeSeconds": 3600
+  }
+]

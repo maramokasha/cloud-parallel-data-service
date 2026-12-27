@@ -4,5 +4,10 @@
 __pycache__/
 *.pyc
 .env
+.env.*
 venv/
 .venv/
+*.pem
+*.key
+*service-account*.json
+*service_account*.json

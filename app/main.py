@@ -1,3 +1,6 @@
+import base64
+import binascii
+import hmac
 import json
 import os
 import uuid
@@ -7,7 +10,7 @@ from urllib.parse import quote
 
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from google.api_core.exceptions import NotFound
 from google.cloud import dataproc_v1, firestore, storage
@@ -24,6 +27,12 @@ REGION = os.getenv("DATAPROC_REGION", "us-central1")
 USE_FIRESTORE = os.getenv("USE_FIRESTORE", "true").lower() == "true"
 SPARK_RUNTIME_VERSION = os.getenv("SPARK_RUNTIME_VERSION", "2.2")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+APP_USERNAME = os.getenv("APP_USERNAME", "")
+APP_PASSWORD = os.getenv("APP_PASSWORD", "")
+APP_ORIGIN = os.getenv(
+    "APP_ORIGIN",
+    "https://cloud-parallel-data-processing-service-723631929985.us-central1.run.app"
+)
 
 OPERATIONS = {
     "profile", "clean", "kmeans", "classification", "regression",
@@ -33,6 +42,49 @@ OPERATIONS = {
 app = FastAPI(title="Cloud-Based Parallel Data Processing Service")
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
+@app.middleware("http")
+async def basic_auth(request, call_next):
+    if not APP_USERNAME or not APP_PASSWORD:
+        return Response(
+            "Application authentication is not configured.",
+            status_code=503
+        )
+
+    auth_header = request.headers.get("Authorization", "")
+
+    try:
+        scheme, encoded = auth_header.split(" ", 1)
+
+        if scheme.lower() != "basic":
+            raise ValueError("Invalid authentication scheme")
+
+        decoded = base64.b64decode(
+            encoded, validate=True
+        ).decode("utf-8")
+
+        username, separator, password = decoded.partition(":")
+
+        valid = (
+            bool(separator)
+            and hmac.compare_digest(username, APP_USERNAME)
+            and hmac.compare_digest(password, APP_PASSWORD)
+        )
+
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        valid = False
+
+    if not valid:
+        return Response(
+            "Authentication required.",
+            status_code=401,
+            headers={
+                "WWW-Authenticate":
+                'Basic realm="Cloud Data Processing Service"'
+            }
+        )
+
+    return await call_next(request)
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -40,6 +92,23 @@ def now():
 
 def storage_client():
     return storage.Client(project=PROJECT or None)
+
+def create_resumable_upload_url(
+    object_name: str,
+    content_type: str,
+    size: int
+):
+    if not BUCKET:
+        raise RuntimeError("GCS_BUCKET is not configured.")
+
+    blob = storage_client().bucket(BUCKET).blob(object_name)
+
+    return blob.create_resumable_upload_session(
+        content_type=content_type,
+        size=size,
+        origin=APP_ORIGIN,
+        timeout=600,
+    )   
 
 
 def firestore_client():
@@ -156,6 +225,130 @@ def health():
         "firestore_enabled": bool(USE_FIRESTORE and PROJECT),
         "dataproc_region": REGION,
     }
+
+@app.post("/api/upload/session")
+async def create_upload_session(
+    filename: str = Form(...),
+    size: int = Form(...)
+):
+    filename = Path(filename).name
+    ext = Path(filename).suffix.lower()
+
+    if ext not in {".csv", ".json", ".parquet"}:
+        raise HTTPException(
+            400,
+            "Supported formats: CSV, JSON, and Parquet."
+        )
+
+    if size <= 0 or size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            413,
+            f"Maximum upload size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+        )
+
+    if not BUCKET:
+        raise HTTPException(
+            503,
+            "Cloud Storage is not configured."
+        )
+
+    dataset_id = str(uuid.uuid4())
+    object_name = f"uploads/{dataset_id}/{filename}"
+
+    try:
+        upload_url = create_resumable_upload_url(
+            object_name,
+            "application/octet-stream",
+            size
+        )
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            f"Could not create upload session: {exc}"
+        ) from exc
+
+    return {
+        "dataset_id": dataset_id,
+        "object_name": object_name,
+        "upload_url": upload_url,
+    }
+
+
+@app.post("/api/upload/complete")
+async def complete_upload(
+    dataset_id: str = Form(...),
+    object_name: str = Form(...),
+    filename: str = Form(...),
+    size: int = Form(...)
+):
+    filename = Path(filename).name
+    ext = Path(filename).suffix.lower()
+
+    if ext not in {".csv", ".json", ".parquet"}:
+        raise HTTPException(
+            400,
+            "Supported formats: CSV, JSON, and Parquet."
+        )
+
+    if size <= 0 or size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            413,
+            f"Maximum upload size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+        )
+
+    expected_object_name = f"uploads/{dataset_id}/{filename}"
+
+    if object_name != expected_object_name:
+        raise HTTPException(400, "Invalid upload reference.")
+
+    if not BUCKET:
+        raise HTTPException(503, "Cloud Storage is not configured.")
+
+    blob = storage_client().bucket(BUCKET).blob(object_name)
+
+    try:
+        blob.reload(timeout=60)
+    except NotFound:
+        raise HTTPException(400, "Uploaded file was not found in Cloud Storage.")
+
+    actual_size = int(blob.size or 0)
+
+    if actual_size != size or actual_size > MAX_UPLOAD_BYTES:
+        blob.delete()
+        raise HTTPException(400, "Uploaded file size does not match.")
+
+    local_path = DATA_DIR / f"{dataset_id}{ext}"
+
+    try:
+        blob.download_to_filename(str(local_path), timeout=600)
+
+        info = validate_and_preview(local_path, ext)
+
+        dataset = {
+            "dataset_id": dataset_id,
+            "filename": filename,
+            "uri": f"gs://{BUCKET}/{object_name}",
+            "created_at": now(),
+            **info,
+        }
+
+        save_record("datasets", dataset_id, dataset)
+
+        return dataset
+
+    except ValueError as exc:
+        blob.delete()
+        raise HTTPException(400, str(exc)) from exc
+
+    except Exception as exc:
+        raise HTTPException(
+            500,
+            f"Could not complete dataset upload: {exc}"
+        ) from exc
+
+    finally:
+        if local_path.exists():
+            local_path.unlink()
 
 
 @app.post("/api/upload")
